@@ -4,17 +4,20 @@
 ////
 //// ## Usage
 ////
+//// This package does not parse the HTTP body. Split it into
+//// `multipart.FormPart`s with your server's multipart parser, and cap the
+//// body size there: `max_file_size` is checked after the parts are in memory.
+////
 //// ```gleam
-//// import mochi_upload
-//// import mochi_upload/upload
 //// import mochi_upload/multipart
 ////
-//// let config = mochi_upload.default_config()
-////   |> mochi_upload.with_max_file_size(10 * 1024 * 1024)
+//// let config =
+////   multipart.default_config()
+////   |> multipart.with_max_file_size(10 * 1024 * 1024)
 ////
-//// case multipart.parse_multipart(body, boundary, config) {
+//// case multipart.parse_multipart_request(form_parts, config) {
 ////   Ok(request) -> execute_with_uploads(request)
-////   Error(e) -> handle_error(e)
+////   Error(e) -> handle_error(multipart.format_error(e))
 //// }
 //// ```
 

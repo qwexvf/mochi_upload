@@ -253,15 +253,18 @@ fn parse_operations_json(
       // Check if it's an array (batch) or object (single)
       case get_list_raw(value) {
         Ok(items) -> {
-          // Batch operations
-          let ops =
-            list.filter_map(items, fn(item) {
-              case parse_single_operation(item) {
-                Ok(op) -> Ok(op)
-                Error(_) -> Error(Nil)
-              }
+          // Map paths address operations by index, so dropping an invalid
+          // one would shift every later file onto the wrong operation.
+          list.index_map(items, fn(item, index) {
+            parse_single_operation(item)
+            |> result.map_error(fn(e) {
+              InvalidOperationsJson(
+                "operation " <> int.to_string(index) <> ": " <> e,
+              )
             })
-          Ok(BatchOperations(ops))
+          })
+          |> result.all
+          |> result.map(BatchOperations)
         }
         Error(_) -> {
           // Single operation
@@ -509,51 +512,80 @@ fn apply_file_to_paths(
   file: UploadedFile,
   prefix: String,
 ) -> Result(Dict(String, Dynamic), MultipartError) {
-  // The strip length is fixed for all paths in this batch — compute it
-  // once outside the fold instead of recomputing per iteration.
-  let full_prefix = prefix <> "variables."
-  let strip_len = string.length(full_prefix)
-  list.fold(paths, Ok(variables), fn(acc, path) {
-    case acc {
-      Error(e) -> Error(e)
-      Ok(vars) -> {
-        let stripped = string.drop_start(path, strip_len)
-        let segments = string.split(stripped, ".")
-        case insert_at_path(vars, segments, upload.to_dynamic(file)) {
-          Ok(updated) -> Ok(updated)
-          Error(_) -> Error(InvalidMapJson("Invalid variable path: " <> path))
-        }
-      }
-    }
+  let strip_len = string.length(prefix <> "variables.")
+  list.try_fold(paths, variables, fn(vars, path) {
+    let segments = string.split(string.drop_start(path, strip_len), ".")
+    set_variable(vars, segments, upload.to_dynamic(file))
+    |> result.replace_error(MapPathNotFound(path))
   })
 }
 
-/// Recursively insert a value at a nested path within a Dict(String, Dynamic)
-fn insert_at_path(
+// The spec requires each map path to point at an existing null in the
+// operations, so a path may not add variables or overwrite values.
+fn set_variable(
   vars: Dict(String, Dynamic),
   path: List(String),
-  value: Dynamic,
+  file: Dynamic,
 ) -> Result(Dict(String, Dynamic), Nil) {
   case path {
     [] -> Error(Nil)
-    [key] -> Ok(dict.insert(vars, key, value))
-    [key, ..rest] -> {
-      let inner = case dict.get(vars, key) {
-        Ok(existing) ->
-          case
-            decode.run(existing, decode.dict(decode.string, decode.dynamic))
-          {
-            Ok(d) -> d
-            Error(_) -> dict.new()
-          }
-        Error(_) -> dict.new()
-      }
-      case insert_at_path(inner, rest, value) {
-        Ok(updated_inner) ->
-          Ok(dict.insert(vars, key, types.to_dynamic(updated_inner)))
-        Error(e) -> Error(e)
-      }
+    [name, ..rest] -> {
+      use current <- result.try(dict.get(vars, name))
+      use updated <- result.map(set_at_path(current, rest, file))
+      dict.insert(vars, name, updated)
     }
+  }
+}
+
+fn set_at_path(
+  value: Dynamic,
+  path: List(String),
+  file: Dynamic,
+) -> Result(Dynamic, Nil) {
+  case path {
+    [] ->
+      case decode.run(value, decode.optional(decode.dynamic)) {
+        Ok(None) -> Ok(file)
+        _ -> Error(Nil)
+      }
+    [segment, ..rest] ->
+      case get_dict_raw(value), get_list_raw(value), int.parse(segment) {
+        Ok(d), _, _ -> {
+          use child <- result.try(dict.get(d, segment))
+          use updated <- result.map(set_at_path(child, rest, file))
+          types.to_dynamic(dict.insert(d, segment, updated))
+        }
+        _, Ok(items), Ok(index) -> {
+          use updated_items <- result.map(set_list_item(
+            items,
+            index,
+            rest,
+            file,
+          ))
+          types.to_dynamic(updated_items)
+        }
+        _, _, _ -> Error(Nil)
+      }
+  }
+}
+
+fn set_list_item(
+  items: List(Dynamic),
+  index: Int,
+  rest: List(String),
+  file: Dynamic,
+) -> Result(List(Dynamic), Nil) {
+  case items, index {
+    [], _ -> Error(Nil)
+    [item, ..tail], 0 -> {
+      use updated <- result.map(set_at_path(item, rest, file))
+      [updated, ..tail]
+    }
+    [item, ..tail], i if i > 0 -> {
+      use updated_tail <- result.map(set_list_item(tail, i - 1, rest, file))
+      [item, ..updated_tail]
+    }
+    _, _ -> Error(Nil)
   }
 }
 
