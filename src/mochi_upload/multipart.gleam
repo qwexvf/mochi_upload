@@ -197,13 +197,17 @@ pub fn parse_multipart_request(
           use files <- result.try(process_files(file_parts, file_map, config))
 
           // Apply files to operations
-          use final_operations <- result.try(apply_files_to_operations(
-            operations,
-            file_map,
-            files,
-          ))
-
-          Ok(MultipartGraphQLRequest(operations: final_operations, files: files))
+          case apply_files_to_operations(operations, file_map, files) {
+            Ok(final_operations) ->
+              Ok(MultipartGraphQLRequest(
+                operations: final_operations,
+                files: files,
+              ))
+            Error(e) -> {
+              delete_files(files)
+              Error(e)
+            }
+          }
         }
       }
     }
@@ -338,73 +342,73 @@ fn get_file_parts(parts: List(FormPart)) -> List(FormPart) {
 
 fn process_files(
   parts: List(FormPart),
-  _file_map: Dict(String, List(String)),
+  file_map: Dict(String, List(String)),
   config: MultipartConfig,
 ) -> Result(Dict(String, UploadedFile), MultipartError) {
-  let results = list.map(parts, fn(part) { process_file_part(part, config) })
+  // Parts the map does not reference are never used, so they are not written.
+  let parts = list.filter(parts, fn(part) { dict.has_key(file_map, part.name) })
 
-  // Check for errors
-  let errors =
-    list.filter_map(results, fn(r) {
-      case r {
-        Error(e) -> Ok(e)
-        Ok(_) -> Error(Nil)
+  // Validate every part before writing any, so a rejected request leaves
+  // nothing on disk.
+  use _ <- result.try(
+    list.try_each(parts, fn(part) { check_file_part(part, config) }),
+  )
+  write_file_parts(parts, config, [])
+}
+
+fn check_file_part(
+  part: FormPart,
+  config: MultipartConfig,
+) -> Result(Nil, MultipartError) {
+  let filename = option.unwrap(part.filename, part.name)
+  let size = bit_array.byte_size(part.content)
+  case size > config.max_file_size {
+    True -> Error(FileTooLarge(filename, size, config.max_file_size))
+    False ->
+      case validate_mime_type(part.content_type, config) {
+        False -> Error(InvalidMimeType(filename, part.content_type))
+        True -> Ok(Nil)
       }
-    })
-
-  case errors {
-    [first, ..] -> Error(first)
-    [] -> {
-      let files =
-        list.filter_map(results, fn(r) {
-          case r {
-            Ok(#(name, file)) -> Ok(#(name, file))
-            Error(_) -> Error(Nil)
-          }
-        })
-        |> dict.from_list
-      Ok(files)
-    }
   }
 }
 
-fn process_file_part(
-  part: FormPart,
+fn write_file_parts(
+  parts: List(FormPart),
   config: MultipartConfig,
-) -> Result(#(String, UploadedFile), MultipartError) {
-  let filename = option.unwrap(part.filename, part.name)
-  let size = bit_array.byte_size(part.content)
-
-  // Check size
-  case size > config.max_file_size {
-    True -> Error(FileTooLarge(filename, size, config.max_file_size))
-    False -> {
-      // Check MIME type
-      case validate_mime_type(part.content_type, config) {
-        False -> Error(InvalidMimeType(filename, part.content_type))
-        True -> {
-          // Write to temp file
-          let temp_path = generate_temp_path(config.temp_directory, filename)
-          case simplifile.write_bits(temp_path, part.content) {
-            Ok(_) -> {
-              let file =
-                upload.new_uploaded_file(
-                  filename,
-                  part.content_type,
-                  temp_path,
-                  size,
-                )
-              Ok(#(part.name, file))
-            }
-            Error(err) ->
-              Error(InvalidMultipartFormat(
-                "Failed to write file: " <> simplifile.describe_error(err),
-              ))
-          }
+  written: List(#(String, UploadedFile)),
+) -> Result(Dict(String, UploadedFile), MultipartError) {
+  case parts {
+    [] -> Ok(dict.from_list(written))
+    [part, ..rest] -> {
+      let filename = option.unwrap(part.filename, part.name)
+      let temp_path = generate_temp_path(config.temp_directory, filename)
+      case simplifile.write_bits(temp_path, part.content) {
+        Ok(_) -> {
+          let file =
+            upload.new_uploaded_file(
+              filename,
+              part.content_type,
+              temp_path,
+              bit_array.byte_size(part.content),
+            )
+          write_file_parts(rest, config, [#(part.name, file), ..written])
+        }
+        Error(err) -> {
+          delete_files(dict.from_list(written))
+          Error(InvalidMultipartFormat(
+            "Failed to write file: " <> simplifile.describe_error(err),
+          ))
         }
       }
     }
   }
+}
+
+fn delete_files(files: Dict(String, UploadedFile)) -> Nil {
+  dict.each(files, fn(_, file) {
+    let _ = simplifile.delete(file.path)
+    Nil
+  })
 }
 
 fn validate_mime_type(mime: String, config: MultipartConfig) -> Bool {
@@ -558,8 +562,13 @@ fn insert_at_path(
 // ============================================================================
 
 fn generate_temp_path(dir: String, filename: String) -> String {
-  let timestamp = int.to_string(get_random_int())
-  dir <> "/mochi_upload_" <> timestamp <> "_" <> sanitize_filename(filename)
+  // Random rather than a counter: a predictable name in a shared temp
+  // directory lets another local user pre-create it as a symlink.
+  dir
+  <> "/mochi_upload_"
+  <> random_token()
+  <> "_"
+  <> sanitize_filename(filename)
 }
 
 fn sanitize_filename(filename: String) -> String {
@@ -657,5 +666,5 @@ fn get_string_list_raw(value: Dynamic) -> Result(List(String), Nil) {
   |> result.map_error(fn(_) { Nil })
 }
 
-@external(erlang, "mochi_random_ffi", "unique_positive_int")
-fn get_random_int() -> Int
+@external(erlang, "mochi_upload_ffi", "random_token")
+fn random_token() -> String

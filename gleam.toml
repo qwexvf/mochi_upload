@@ -13,3 +13,5 @@ mochi = ">= 3.0.0 and < 4.0.0"
 
 [dev-dependencies]
 gleeunit = ">= 1.11.0 and < 2.0.0"
+[erlang]
+extra_applications = ["crypto"]
