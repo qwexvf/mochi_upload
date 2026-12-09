@@ -129,9 +129,13 @@ fn serialize_upload(_value: Dynamic) -> Result(Dynamic, String) {
 }
 
 fn parse_upload_value(value: Dynamic) -> Result(Dynamic, String) {
-  // The value should already be an UploadedFile created by the multipart parser
-  // Just pass it through
-  Ok(value)
+  // Only the multipart parser produces an UploadedFile. Anything else (for
+  // example a string sent in a plain JSON request) must be rejected here, or
+  // resolvers would receive it typed as UploadedFile.
+  case from_dynamic(value) {
+    Ok(_) -> Ok(value)
+    Error(message) -> Error(message)
+  }
 }
 
 fn parse_upload_literal(_value: Dynamic) -> Result(Dynamic, String) {
@@ -318,12 +322,15 @@ pub fn to_dynamic(upload: UploadedFile) -> Dynamic {
   types.to_dynamic(upload)
 }
 
-/// Try to extract an UploadedFile from a Dynamic value
+/// Try to extract an UploadedFile from a Dynamic value.
+/// Returns an error when the value is not an UploadedFile.
 pub fn from_dynamic(value: Dynamic) -> Result(UploadedFile, String) {
-  // In practice, the multipart parser creates the UploadedFile
-  // and passes it directly, so this is mainly for type coercion
-  Ok(unsafe_coerce(value))
+  case to_uploaded_file(value) {
+    Ok(file) -> Ok(file)
+    Error(Nil) ->
+      Error("Expected an uploaded file, got " <> string.inspect(value))
+  }
 }
 
-@external(erlang, "gleam_stdlib", "identity")
-fn unsafe_coerce(value: Dynamic) -> UploadedFile
+@external(erlang, "mochi_upload_ffi", "to_uploaded_file")
+fn to_uploaded_file(value: Dynamic) -> Result(UploadedFile, Nil)

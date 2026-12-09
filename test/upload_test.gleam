@@ -1,6 +1,7 @@
 // Tests for mochi_upload/upload.gleam - File upload handling
 import gleam/list
 import gleeunit/should
+import mochi/types
 import mochi_upload/upload
 
 // ============================================================================
@@ -284,4 +285,20 @@ import gleam/string
 
 fn contains(haystack: String, needle: String) -> Bool {
   string.contains(haystack, needle)
+}
+
+pub fn from_dynamic_rejects_non_upload_test() {
+  upload.from_dynamic(types.to_dynamic("not a file"))
+  |> should.be_error
+}
+
+pub fn from_dynamic_rejects_other_tuple_test() {
+  upload.from_dynamic(types.to_dynamic(#("uploaded_file", 1, 2, 3, 4)))
+  |> should.be_error
+}
+
+pub fn upload_scalar_rejects_string_value_test() {
+  let scalar = upload.upload_scalar()
+  scalar.parse_value(types.to_dynamic("/etc/passwd"))
+  |> should.be_error
 }
